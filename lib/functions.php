@@ -10,6 +10,14 @@ function money($x)
     return number_format((float)$x, 2, ',', ' ');
 }
 
+/**
+ * Форматирует сумму для JSON с двумя знаками после точки.
+ */
+function format_amount_for_json(int $amount_units): string
+{
+    return number_format($amount_units / 100, 2, '.', '');
+}
+
 function num($x, $decimals = 0)
 {
     return number_format((float)$x, $decimals, ',', ' ');

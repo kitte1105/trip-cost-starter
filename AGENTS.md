@@ -14,7 +14,7 @@
   2. otherwise, if **every** cargo row has `weight_kg IS NOT NULL AND > 0`, split by weight;
   3. otherwise, split equally between the distinct clients in the trip, not between `cargo` rows.
 - `NULL` and `0` are invalid for both volume and weight. An invalid weight alone does not block a volume-based split, but one invalid volume in the trip disables the volume method for the whole trip.
-- Replace the current `round($cost * $share, 2)` in `calc_share()`. Work in integer kopecks and distribute the remainder deterministically. The exact remainder rule is an implementation decision, but the sum of shares must never differ from the trip cost.
+- The new calculation uses integer kopecks and distributes the rounding remainder deterministically. The legacy `calc_share()` remains unchanged in business behavior; do not use it as the new calculation entry point.
 - New APIs: `GET /api/trip_split.php?trip_id=...`, `GET /api/billing_preview.php?period=...`, `POST /api/billing_apply.php`. Preview must not write to the database. Apply creates missing calculations, recalculates existing ones, never creates duplicates, and reports what changed.
 - New screen `public/billing.php`: month picker, "Show" button, a before/after/difference table per client with totals, and an "Apply" button with confirmation. The "Cost distribution" block on the trip card must read from `trip_split.php` via jQuery, like the other API-driven tables.
 - Recalculate October 2026 through the new screen. Keep the old invoices and invoice lines in `invoices` / `invoice_lines`, including sent and exported ones: do not overwrite or delete them. Store the new results in separate tables.
@@ -41,7 +41,10 @@
 - `lib/db.php` returns the single PDO connection to `data/app.sqlite`, enables exceptions, and turns foreign keys on.
 - `lib/functions.php` provides `h()`, `money()`, `num()`, `json_out()`, and the page shell/menu helpers `page_header()` / `page_footer()`. Reuse these in new pages and APIs; keep all user-facing strings in Russian.
 - `lib/billing.php` is the main place for calculation logic:
-  - `calc_share($trip_id)` currently splits by weight and rounds each share separately; replace/extend it with the method-selection and exact-remainder rules above;
+  - `get_trip()` and `get_cargo_by_trip()` fetch a trip and cargo aggregated by client;
+  - `choose_split_method($trip_id, $default)` queries which methods are valid for every cargo row; `NULL` and values `<= 0` invalidate a method. It uses the requested available method, otherwise the priority `volume`, `weight`, `equal`;
+  - `normalize_cost_divided_by_clients($cost, $client_units)` returns per-client shares and amounts, with the rounding remainder allocated deterministically by `client_id`;
+  - `calc_trip_split($trip_id, $split_by = 'volume')` is the new calculation entry point. `calc_share($trip_id)` remains the legacy weight-based calculation used by existing consumers, including `public/load_report.php`;
   - `billing_run_period($period)` currently writes straight to `invoices` / `invoice_lines`; new apply must not reuse it for writes to the old tables.
 - `public/trip.php` still renders the share table server-side. Keep the trip and cargo cards there, but move the "Cost distribution" block to jQuery + `trip_split.php`.
 - `public/api/trips.php` is the API pattern: prepared statements, filters, and `json_out()`. Follow it for the new endpoints, with validation for `trip_id` and `period` (`YYYY-MM`).

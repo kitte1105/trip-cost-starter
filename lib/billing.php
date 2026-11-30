@@ -1,35 +1,70 @@
 <?php
 
 /**
+ * Получить рейс по идентификатору.
+ * Возвращает null, если рейс не найден.
+ */
+function get_trip(int $trip_id): ?array
+{
+    $st = db()->prepare('SELECT * FROM trips WHERE id = ?');
+    $st->execute([$trip_id]);
+    $trip = $st->fetch();
+
+    return $trip === false ? null : $trip;
+}
+
+/**
+ * Получить грузы рейса, сгруппированные по клиенту.
+ * Строки отсортированы по имени клиента.
+ */
+function get_cargo_by_trip(int $trip_id): array
+{
+    $st = db()->prepare("SELECT c.client_id, cl.name,
+        COUNT(c.id) AS cargo_count,
+        SUM(c.weight_kg) AS weight_kg,
+        SUM(c.volume_m3) AS volume_m3
+        FROM cargo c
+        JOIN clients cl ON cl.id = c.client_id
+        WHERE c.trip_id = ?
+        GROUP BY c.client_id, cl.name
+        ORDER BY cl.name, c.client_id");
+    $st->execute([$trip_id]);
+
+    return $st->fetchAll();
+}
+
+/**
  * Доли клиентов в стоимости рейса.
  *
- * Стоимость рейса делится между клиентами пропорционально весу их груза.
+ * Стоимость делится между клиентами пропорционально весу груза.
  * Возвращает [client_id => [name, weight_kg, share, amount]], share: доля от 0 до 1.
+ * Данные берём через get_trip() и get_cargo_by_trip().
  */
 function calc_share($trip_id)
 {
     $trip_id = (int)$trip_id;
-    $trip = db()->query("SELECT cost FROM trips WHERE id = $trip_id")->fetch();
-    $rows = db()->query("SELECT c.client_id, cl.name, SUM(c.weight_kg) AS weight_kg
-        FROM cargo c
-        JOIN clients cl ON cl.id = c.client_id
-        WHERE c.trip_id = $trip_id
-        GROUP BY c.client_id, cl.name")->fetchAll();
+    $trip = get_trip($trip_id);
+    if ($trip === null) {
+        return [];
+    }
+
+    $rows = get_cargo_by_trip($trip_id);
 
     $total_weight = 0;
     foreach ($rows as $row) {
         $total_weight += $row['weight_kg'];
     }
 
-    $result = array();
+    $result = [];
     foreach ($rows as $row) {
         $share = $total_weight > 0 ? $row['weight_kg'] / $total_weight : 0;
-        $result[$row['client_id']] = array(
+        $client_id = (int)$row['client_id'];
+        $result[$client_id] = [
             'name' => $row['name'],
             'weight_kg' => $row['weight_kg'],
             'share' => $share,
             'amount' => round($trip['cost'] * $share, 2),
-        );
+        ];
     }
 
     return $result;
@@ -83,4 +118,166 @@ function billing_run_period($period)
     $db->commit();
 
     return array('created' => $created, 'updated' => $updated);
+}
+
+/**
+ * Проверка: значение можно использовать как вес или объём.
+ * Некорректными считаются null, нечисловые значения и значения <= 0.
+ */
+function is_valid_split_value(mixed $value): bool
+{
+    if (!is_numeric($value)) {
+        return false;
+    }
+
+    $number = (float)$value;
+
+    return is_finite($number) && $number > 0;
+}
+
+/**
+ * Выбор метода распределения для рейса: volume, weight или equal.
+ * Допустимые методы получаем отдельным запросом к базе.
+ * Если предпочтительный метод доступен, используется он.
+ * Иначе метод выбирается по приоритету volume, weight, equal.
+ *
+ * @param string $default Предпочтительный метод: volume, weight или equal.
+ */
+function choose_split_method(int $trip_id, $default = 'volume'): string
+{
+    $st = db()->prepare("SELECT
+            CASE WHEN SUM(c.volume_m3 IS NULL OR c.volume_m3 <= 0) = 0
+                    THEN 'volume,' ELSE '' END
+                || CASE WHEN SUM(c.weight_kg IS NULL OR c.weight_kg <= 0) = 0
+                    THEN 'weight,' ELSE '' END
+                || 'equal' AS methods
+        FROM cargo c
+        WHERE c.trip_id = ?");
+    $st->execute([$trip_id]);
+    $methods = explode(',', (string)$st->fetchColumn());
+
+    $default = is_string($default) ? $default : 'volume';
+    if (in_array($default, $methods, true)) {
+        return $default;
+    }
+
+    foreach (['volume', 'weight', 'equal'] as $method) {
+        if (in_array($method, $methods, true)) {
+            return $method;
+        }
+    }
+
+    return 'equal';
+}
+
+/**
+ * Распределяет стоимость между клиентами так, чтобы сумма долей
+ * совпадала со стоимостью с точностью до двух знаков.
+ * Остаток распределяем по largest remainder, при равенстве — по client_id.
+ *
+ * @param array $client_units Ключ — client_id, значение — положительная
+ *                            основа распределения.
+ * @return array Ключ — client_id, значение — share, amount_units и amount.
+ */
+function normalize_cost_divided_by_clients(float|int|string $cost, array $client_units): array
+{
+    $total_units = (int)round(((float)$cost) * 100);
+
+    $units = [];
+    foreach ($client_units as $client_id => $unit) {
+        if (is_valid_split_value($unit)) {
+            $units[$client_id] = (float)$unit;
+        }
+    }
+
+    if (!$units) {
+        return [];
+    }
+
+    $unit_sum = array_sum($units);
+
+    $result = [];
+    $remainders = [];
+    $allocated = 0;
+
+    foreach ($units as $client_id => $unit) {
+        $exact = $total_units * ($unit / $unit_sum);
+        $whole = (int)floor($exact);
+        $result[$client_id] = [
+            'share' => $unit / $unit_sum,
+            'amount_units' => $whole,
+            'amount' => format_amount_for_json($whole),
+        ];
+        $remainders[$client_id] = $exact - $whole;
+        $allocated += $whole;
+    }
+
+    $left = $total_units - $allocated;
+
+    uksort($remainders, static function ($a, $b) use ($remainders): int {
+        return [$remainders[$b], (int)$a] <=> [$remainders[$a], (int)$b];
+    });
+
+    foreach (array_keys($remainders) as $client_id) {
+        if ($left <= 0) {
+            break;
+        }
+        $result[$client_id]['amount_units']++;
+        $result[$client_id]['amount'] = format_amount_for_json($result[$client_id]['amount_units']);
+        $left--;
+    }
+
+    return $result;
+}
+
+/**
+ * Полный расчёт долей рейса по новым правилам.
+ * Возвращает null, если рейс не найден.
+ *
+ * @param string $split_by Предпочтительный метод: volume, weight или equal.
+ */
+function calc_trip_split(int $trip_id, $split_by = 'volume'): ?array
+{
+    $trip = get_trip($trip_id);
+    if ($trip === null) {
+        return null;
+    }
+
+    $cargo_rows = get_cargo_by_trip($trip_id);
+
+    $method = choose_split_method($trip_id, $split_by);
+    $clients = $cargo_rows;
+
+    $units = [];
+    foreach ($clients as $client) {
+        $client_key = (int)$client['client_id'];
+        $units[$client_key] = match ($method) {
+            'volume' => $client['volume_m3'],
+            'weight' => $client['weight_kg'],
+            default => 1,
+        };
+    }
+
+    $normalized = normalize_cost_divided_by_clients($trip['cost'], $units);
+
+    foreach ($clients as &$client) {
+        $client_key = (int)$client['client_id'];
+        $client = array_merge($client, $normalized[$client_key] ?? [
+            'share' => 0.0,
+            'amount_units' => 0,
+            'amount' => format_amount_for_json(0),
+        ]);
+    }
+    unset($client);
+
+    $cost_units = (int)round(((float)$trip['cost']) * 100);
+
+    return [
+        'trip_id' => (int)$trip['id'],
+        'number' => (string)$trip['number'],
+        'cost_units' => $cost_units,
+        'cost' => format_amount_for_json($cost_units),
+        'basis' => $method,
+        'clients' => $clients,
+    ];
 }
