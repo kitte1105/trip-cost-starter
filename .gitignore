@@ -1,2 +1,4 @@
 data/app.sqlite
 vendor/
+.idea
+.DS_Store
