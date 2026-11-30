@@ -1,4 +1,5 @@
 data/app.sqlite
 vendor/
+.phpunit.result.cache
 .idea
 .DS_Store

@@ -23,6 +23,15 @@ docker run --rm -it -p 8000:8000 -v "$PWD":/app -w /app php:8.4-cli \
 `php bin/reset-db.php` пересоздаёт базу `data/app.sqlite` из `data/schema.sql` и `data/seed.sql`. Так можно вернуть
 исходные данные в любой момент.
 
+## Тесты
+
+Тесты расчёта распределения выполняются без подключения к базе данных. Нужны Composer и PHP 8.2+.
+
+```bash
+composer install
+composer test
+```
+
 ## Что внутри
 
 | Папка | Что в ней |
