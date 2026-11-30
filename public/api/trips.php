@@ -1,5 +1,8 @@
 <?php
 require __DIR__ . '/../../lib/bootstrap.php';
+require_once __DIR__ . '/../../lib/api.php';
+
+require_api_method(['GET']);
 
 $where = array('1 = 1');
 $params = array();
