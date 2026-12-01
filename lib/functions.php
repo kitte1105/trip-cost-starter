@@ -13,9 +13,17 @@ function money($x)
 /**
  * Форматирует сумму для JSON с двумя знаками после точки.
  */
-function format_amount_for_json(int $amount_units): string
+function format_amount_for_json(int $amount_kopecks): string
 {
-    return number_format($amount_units / 100, 2, '.', '');
+    return number_format($amount_kopecks / 100, 2, '.', '');
+}
+
+/**
+ * Переводит денежную сумму в целое количество копеек.
+ */
+function to_kopecks(float|int|string $amount): int
+{
+    return (int)round((float)$amount * 100);
 }
 
 function num($x, $decimals = 0)
@@ -68,8 +76,11 @@ function get_success_trip_ids(string $period): array
  *     client_id: int,
  *     client_name: string,
  *     period: string,
- *     total_units: int,
- *     total: string
+ *     total: string,
+ *     invoice_lines: array<int, array{
+ *         trip_id: int,
+ *         amount: string
+ *     }>
  * }>
  */
 function get_calculated_invoices_by_period(
@@ -93,16 +104,22 @@ function get_calculated_invoices_by_period(
                     'client_name' => $split_client['name'],
                     'period' => $period,
                     'total_units' => 0,
+                    'invoice_lines' => [],
                 ];
             }
 
             $calculated_invoices[$client_id]['total_units'] +=
-                $split_client['amount_units'];
+                to_kopecks($split_client['amount']);
+            $calculated_invoices[$client_id]['invoice_lines'][] = [
+                'trip_id' => (int)$trip_id,
+                'amount' => $split_client['amount'],
+            ];
         }
     }
 
     foreach ($calculated_invoices as &$invoice) {
         $invoice['total'] = format_amount_for_json($invoice['total_units']);
+        unset($invoice['total_units']);
     }
     unset($invoice);
 

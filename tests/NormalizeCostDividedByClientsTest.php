@@ -16,6 +16,7 @@ final class NormalizeCostDividedByClientsTest extends TestCase
         self::assertSame('40.00', $result[2]['amount']);
         self::assertSame('40.00', $result[3]['amount']);
         self::assertSame(1 / 3, $result[1]['share']);
+        self::assertArrayNotHasKey('amount_units', $result[1]);
     }
 
     public function testDifferentUnitsReceiveProportionalShares(): void
@@ -40,7 +41,10 @@ final class NormalizeCostDividedByClientsTest extends TestCase
             30 => 13,
         ]);
 
-        $allocated_units = array_sum(array_column($result, 'amount_units'));
+        $allocated_units = array_sum(array_map(
+            static fn(array $client): int => (int)round((float)$client['amount'] * 100),
+            $result
+        ));
 
         self::assertSame(12347, $allocated_units);
         self::assertSame('123.47', number_format($allocated_units / 100, 2, '.', ''));
@@ -54,9 +58,9 @@ final class NormalizeCostDividedByClientsTest extends TestCase
             3 => 3,
         ]);
 
-        self::assertSame(0, $result[1]['amount_units']);
-        self::assertSame(1, $result[2]['amount_units']);
-        self::assertSame(1, $result[3]['amount_units']);
+        self::assertSame('0.00', $result[1]['amount']);
+        self::assertSame('0.01', $result[2]['amount']);
+        self::assertSame('0.01', $result[3]['amount']);
     }
 
     public function testTiedRemaindersPreferLowerClientId(): void
@@ -66,7 +70,7 @@ final class NormalizeCostDividedByClientsTest extends TestCase
             10 => 1,
         ]);
 
-        self::assertSame(1, $result[10]['amount_units']);
-        self::assertSame(0, $result[20]['amount_units']);
+        self::assertSame('0.01', $result[10]['amount']);
+        self::assertSame('0.00', $result[20]['amount']);
     }
 }

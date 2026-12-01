@@ -177,11 +177,11 @@ function choose_split_method(int $trip_id, $default = 'volume'): string
  *
  * @param array $client_units Ключ — client_id, значение — положительная
  *                            основа распределения.
- * @return array Ключ — client_id, значение — share, amount_units и amount.
+ * @return array Ключ — client_id, значение — share и amount.
  */
 function normalize_cost_divided_by_clients(float|int|string $cost, array $client_units): array
 {
-    $total_units = (int)round(((float)$cost) * 100);
+    $total_units = to_kopecks($cost);
 
     $units = [];
     foreach ($client_units as $client_id => $unit) {
@@ -197,6 +197,7 @@ function normalize_cost_divided_by_clients(float|int|string $cost, array $client
     $unit_sum = array_sum($units);
 
     $result = [];
+    $amounts = [];
     $remainders = [];
     $allocated = 0;
 
@@ -205,9 +206,8 @@ function normalize_cost_divided_by_clients(float|int|string $cost, array $client
         $whole = (int)floor($exact);
         $result[$client_id] = [
             'share' => $unit / $unit_sum,
-            'amount_units' => $whole,
-            'amount' => format_amount_for_json($whole),
         ];
+        $amounts[$client_id] = $whole;
         $remainders[$client_id] = $exact - $whole;
         $allocated += $whole;
     }
@@ -222,10 +222,14 @@ function normalize_cost_divided_by_clients(float|int|string $cost, array $client
         if ($left <= 0) {
             break;
         }
-        $result[$client_id]['amount_units']++;
-        $result[$client_id]['amount'] = format_amount_for_json($result[$client_id]['amount_units']);
+        $amounts[$client_id]++;
         $left--;
     }
+
+    foreach ($result as $client_id => &$client) {
+        $client['amount'] = format_amount_for_json($amounts[$client_id]);
+    }
+    unset($client);
 
     return $result;
 }
@@ -262,34 +266,37 @@ function calc_trip_split(int $trip_id, $split_by = 'volume'): ?array
 
     foreach ($clients as &$client) {
         $client_key = (int)$client['client_id'];
-        $client = array_merge($client, $normalized[$client_key] ?? [
+        $normalized_client = $normalized[$client_key] ?? [
             'share' => 0.0,
-            'amount_units' => 0,
             'amount' => format_amount_for_json(0),
-        ]);
+        ];
+        $client['share'] = $normalized_client['share'];
+        $client['amount'] = $normalized_client['amount'];
     }
     unset($client);
-
-    $cost_units = (int)round(((float)$trip['cost']) * 100);
 
     return [
         'trip_id' => (int)$trip['id'],
         'number' => (string)$trip['number'],
-        'cost_units' => $cost_units,
-        'cost' => format_amount_for_json($cost_units),
+        'cost' => format_amount_for_json(to_kopecks($trip['cost'])),
         'basis' => $method,
         'clients' => $clients,
     ];
 }
 
 /**
- * Сравнивает старые счета периода с расчётом по новым правилам без записи в БД.
+ * Сравнивает текущие счета периода с расчётом по новым правилам без записи
+ * в базу данных.
  */
 function billing_preview_period(string $period): array
 {
     $clients = [];
+    $calculated_client_ids = [];
     $total_before_units = 0;
     $total_after_units = 0;
+    $get_lines_st = db()->prepare(
+        'SELECT amount FROM invoice_lines WHERE invoice_id = ?'
+    );
 
     foreach (get_invoices_by_period($period) as $invoice) {
         $client_id = (int)$invoice['client_id'];
@@ -298,12 +305,14 @@ function billing_preview_period(string $period): array
                 'client_id' => $client_id,
                 'name' => $invoice['client_name'],
                 'invoice_id' => (int)$invoice['id'],
+                'invoice_ids' => [],
                 'before_units' => 0,
                 'after_units' => 0,
             ];
         }
 
-        $invoice_units = (int)round((float)$invoice['total'] * 100);
+        $clients[$client_id]['invoice_ids'][] = (int)$invoice['id'];
+        $invoice_units = to_kopecks($invoice['total']);
         $clients[$client_id]['before_units'] += $invoice_units;
         $clients[$client_id]['after_units'] += $invoice_units;
         $total_before_units += $invoice_units;
@@ -312,21 +321,44 @@ function billing_preview_period(string $period): array
 
     foreach (get_calculated_invoices_by_period($period) as $calculated_invoice) {
         $client_id = $calculated_invoice['client_id'];
+        $calculated_client_ids[$client_id] = true;
         if (!isset($clients[$client_id])) {
             $clients[$client_id] = [
                 'client_id' => $client_id,
                 'name' => $calculated_invoice['client_name'],
                 'invoice_id' => null,
+                'invoice_ids' => [],
                 'before_units' => 0,
                 'after_units' => 0,
             ];
         }
 
+        $calculated_total_units = to_kopecks($calculated_invoice['total']);
         $total_after_units -= $clients[$client_id]['after_units'];
-        $clients[$client_id]['after_units'] =
-            $calculated_invoice['total_units'];
-        $total_after_units += $calculated_invoice['total_units'];
+        $clients[$client_id]['after_units'] = $calculated_total_units;
+        $total_after_units += $calculated_total_units;
     }
+
+    foreach ($clients as $client_id => &$client) {
+        if (
+            isset($calculated_client_ids[$client_id])
+            || !$client['invoice_ids']
+        ) {
+            continue;
+        }
+
+        $lines_total_units = 0;
+        foreach ($client['invoice_ids'] as $invoice_id) {
+            $get_lines_st->execute([$invoice_id]);
+            foreach ($get_lines_st->fetchAll() as $line) {
+                $lines_total_units += to_kopecks($line['amount']);
+            }
+        }
+
+        $total_after_units += $lines_total_units - $client['after_units'];
+        $client['after_units'] = $lines_total_units;
+    }
+    unset($client);
 
     $result_clients = [];
 
@@ -348,4 +380,171 @@ function billing_preview_period(string $period): array
         'total_before' => format_amount_for_json($total_before_units),
         'total_after' => format_amount_for_json($total_after_units),
     ];
+}
+
+/**
+ * Применяет новый расчёт счетов за период в существующих таблицах.
+ * Для счета без нового расчёта сверяет итог с суммой строк по рейсам.
+ */
+function billing_apply_period(string $period): array
+{
+    $db = db();
+    $db->beginTransaction();
+
+    try {
+        $calculated_invoices = [];
+
+        foreach (get_calculated_invoices_by_period($period) as $invoice) {
+            $client_id = $invoice['client_id'];
+            $calculated_invoices[$client_id] = $invoice;
+        }
+
+        $existing_invoices = get_invoices_by_period($period);
+        $invoices_by_client = [];
+        foreach ($existing_invoices as $invoice) {
+            $client_id = (int)$invoice['client_id'];
+            if (!isset($invoices_by_client[$client_id])) {
+                $invoices_by_client[$client_id] = $invoice;
+            }
+        }
+
+        $created = 0;
+        $updated = 0;
+        $reconciled = 0;
+        $unchanged = 0;
+
+        $insert_invoice_st = $db->prepare("INSERT INTO invoices
+            (client_id, period, status, total, created_at)
+            VALUES (?, ?, 'draft', ?, datetime('now', 'localtime'))");
+        $delete_lines_st = $db->prepare(
+            'DELETE FROM invoice_lines WHERE invoice_id = ?'
+        );
+        $insert_line_st = $db->prepare("INSERT INTO invoice_lines
+            (invoice_id, trip_id, amount)
+            VALUES (?, ?, ?)");
+        $update_total_st = $db->prepare(
+            'UPDATE invoices SET total = ? WHERE id = ?'
+        );
+        $get_lines_st = $db->prepare("SELECT trip_id, amount
+            FROM invoice_lines
+            WHERE invoice_id = ?
+            ORDER BY trip_id, id");
+
+        foreach ($calculated_invoices as $client_id => $calculated_invoice) {
+            if (isset($invoices_by_client[$client_id])) {
+                $invoice_id = (int)$invoices_by_client[$client_id]['id'];
+                $current_total_units = to_kopecks(
+                    $invoices_by_client[$client_id]['total']
+                );
+
+                $get_lines_st->execute([$invoice_id]);
+                $current_lines = $get_lines_st->fetchAll();
+                $current_lines_by_trip = [];
+                foreach ($current_lines as $line) {
+                    $current_lines_by_trip[(int)$line['trip_id']][] =
+                        to_kopecks($line['amount']);
+                }
+
+                $expected_lines = [];
+                foreach ($calculated_invoice['invoice_lines'] as $line) {
+                    $expected_lines[$line['trip_id']] =
+                        to_kopecks($line['amount']);
+                }
+                ksort($expected_lines);
+                $actual_lines_match = count($current_lines) === count($expected_lines);
+                if ($actual_lines_match) {
+                    foreach ($expected_lines as $trip_id => $amount_units) {
+                        if (
+                            ($current_lines_by_trip[$trip_id] ?? [])
+                            !== [$amount_units]
+                        ) {
+                            $actual_lines_match = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (
+                    $actual_lines_match
+                    && $current_total_units ===
+                        to_kopecks($calculated_invoice['total'])
+                ) {
+                    $unchanged++;
+                    continue;
+                }
+
+                $delete_lines_st->execute([$invoice_id]);
+                foreach ($expected_lines as $trip_id => $amount_units) {
+                    $insert_line_st->execute([
+                        $invoice_id,
+                        $trip_id,
+                        format_amount_for_json($amount_units),
+                    ]);
+                }
+                $update_total_st->execute([
+                    $calculated_invoice['total'],
+                    $invoice_id,
+                ]);
+                $updated++;
+                continue;
+            }
+
+            $insert_invoice_st->execute([
+                $client_id,
+                $period,
+                $calculated_invoice['total'],
+            ]);
+            $invoice_id = (int)$db->lastInsertId();
+
+            foreach ($calculated_invoice['invoice_lines'] as $line) {
+                $insert_line_st->execute([
+                    $invoice_id,
+                    $line['trip_id'],
+                    $line['amount'],
+                ]);
+            }
+            $created++;
+        }
+
+        foreach ($existing_invoices as $invoice) {
+            $client_id = (int)$invoice['client_id'];
+            if (isset($calculated_invoices[$client_id])) {
+                continue;
+            }
+
+            $get_lines_st->execute([(int)$invoice['id']]);
+            $current_lines = $get_lines_st->fetchAll();
+            $lines_total_units = 0;
+            foreach ($current_lines as $line) {
+                $lines_total_units += to_kopecks($line['amount']);
+            }
+
+            $invoice_total_units = to_kopecks($invoice['total']);
+            if ($lines_total_units === $invoice_total_units) {
+                $unchanged++;
+                continue;
+            }
+
+            $update_total_st->execute([
+                format_amount_for_json($lines_total_units),
+                (int)$invoice['id'],
+            ]);
+            $reconciled++;
+        }
+
+        $db->commit();
+
+        return [
+            'created' => $created,
+            'updated' => $updated,
+            'reconciled' => $reconciled,
+            'unchanged' => $unchanged,
+        ];
+    } catch (Throwable $exception) {
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
+
+        throw $exception;
+    }
 }
