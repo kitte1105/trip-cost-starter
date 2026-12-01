@@ -7,13 +7,7 @@ if (!in_array($period, $periods) && $periods) {
     $period = $periods[0];
 }
 
-$st = db()->prepare("SELECT i.*, cl.name AS client_name
-    FROM invoices i
-    JOIN clients cl ON cl.id = i.client_id
-    WHERE i.period = ?
-    ORDER BY cl.name");
-$st->execute(array($period));
-$invoices = $st->fetchAll();
+$invoices = get_invoices_by_period($period);
 
 $total = 0;
 foreach ($invoices as $invoice) {

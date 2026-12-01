@@ -281,3 +281,71 @@ function calc_trip_split(int $trip_id, $split_by = 'volume'): ?array
         'clients' => $clients,
     ];
 }
+
+/**
+ * Сравнивает старые счета периода с расчётом по новым правилам без записи в БД.
+ */
+function billing_preview_period(string $period): array
+{
+    $clients = [];
+    $total_before_units = 0;
+    $total_after_units = 0;
+
+    foreach (get_invoices_by_period($period) as $invoice) {
+        $client_id = (int)$invoice['client_id'];
+        if (!isset($clients[$client_id])) {
+            $clients[$client_id] = [
+                'client_id' => $client_id,
+                'name' => $invoice['client_name'],
+                'invoice_id' => (int)$invoice['id'],
+                'before_units' => 0,
+                'after_units' => 0,
+            ];
+        }
+
+        $invoice_units = (int)round((float)$invoice['total'] * 100);
+        $clients[$client_id]['before_units'] += $invoice_units;
+        $clients[$client_id]['after_units'] += $invoice_units;
+        $total_before_units += $invoice_units;
+        $total_after_units += $invoice_units;
+    }
+
+    foreach (get_calculated_invoices_by_period($period) as $calculated_invoice) {
+        $client_id = $calculated_invoice['client_id'];
+        if (!isset($clients[$client_id])) {
+            $clients[$client_id] = [
+                'client_id' => $client_id,
+                'name' => $calculated_invoice['client_name'],
+                'invoice_id' => null,
+                'before_units' => 0,
+                'after_units' => 0,
+            ];
+        }
+
+        $total_after_units -= $clients[$client_id]['after_units'];
+        $clients[$client_id]['after_units'] =
+            $calculated_invoice['total_units'];
+        $total_after_units += $calculated_invoice['total_units'];
+    }
+
+    $result_clients = [];
+
+    foreach ($clients as $client) {
+        $diff_units = $client['after_units'] - $client['before_units'];
+        $result_clients[] = [
+            'client_id' => $client['client_id'],
+            'name' => $client['name'],
+            'invoice_id' => $client['invoice_id'],
+            'before' => format_amount_for_json($client['before_units']),
+            'after' => format_amount_for_json($client['after_units']),
+            'diff' => format_amount_for_json($diff_units),
+        ];
+    }
+
+    return [
+        'period' => $period,
+        'clients' => $result_clients,
+        'total_before' => format_amount_for_json($total_before_units),
+        'total_after' => format_amount_for_json($total_after_units),
+    ];
+}

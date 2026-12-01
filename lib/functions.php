@@ -28,24 +28,95 @@ function get_clients()
     return db()->query("SELECT * FROM clients ORDER BY name")->fetchAll();
 }
 
+/**
+ * Получить счета за период вместе с именами клиентов.
+ */
+function get_invoices_by_period(string $period): array
+{
+    $st = db()->prepare("SELECT i.*, cl.name AS client_name
+        FROM invoices i
+        JOIN clients cl ON cl.id = i.client_id
+        WHERE i.period = ?
+        ORDER BY cl.name, i.id");
+    $st->execute([$period]);
+
+    return $st->fetchAll();
+}
+
+function get_success_trip_ids(string $period): array
+{
+    $statuses = array_map(
+        static fn(TripStatus $status): string => $status->value,
+        TripStatus::successfulStatuses()
+    );
+    $status_placeholders = implode(', ', array_fill(0, count($statuses), '?'));
+    $trip_st = db()->prepare("SELECT t.id
+        FROM trips t
+        WHERE t.departure_date LIKE ?
+          AND t.status IN ($status_placeholders)
+          AND EXISTS (SELECT 1 FROM cargo c WHERE c.trip_id = t.id)
+        ORDER BY t.departure_date, t.id");
+    $trip_st->execute(array_merge([$period . '%'], $statuses));
+
+    return $trip_st->fetchAll(PDO::FETCH_COLUMN);
+}
+
+/**
+ * Рассчитать суммы счетов клиентов за период без записи в базу.
+ *
+ * @return array<int, array{
+ *     client_id: int,
+ *     client_name: string,
+ *     period: string,
+ *     total_units: int,
+ *     total: string
+ * }>
+ */
+function get_calculated_invoices_by_period(
+    string $period,
+    string $split_by = 'volume'
+): array
+{
+    $calculated_invoices = [];
+
+    foreach (get_success_trip_ids($period) as $trip_id) {
+        $split = calc_trip_split((int)$trip_id, $split_by);
+        if ($split === null) {
+            continue;
+        }
+
+        foreach ($split['clients'] as $split_client) {
+            $client_id = (int)$split_client['client_id'];
+            if (!isset($calculated_invoices[$client_id])) {
+                $calculated_invoices[$client_id] = [
+                    'client_id' => $client_id,
+                    'client_name' => $split_client['name'],
+                    'period' => $period,
+                    'total_units' => 0,
+                ];
+            }
+
+            $calculated_invoices[$client_id]['total_units'] +=
+                $split_client['amount_units'];
+        }
+    }
+
+    foreach ($calculated_invoices as &$invoice) {
+        $invoice['total'] = format_amount_for_json($invoice['total_units']);
+    }
+    unset($invoice);
+
+    return array_values($calculated_invoices);
+}
+
 function trip_status_name($status)
 {
-    $names = array(
-        'planned' => 'Запланирован',
-        'shipped' => 'В пути',
-        'delivered' => 'Доставлен',
-        'cancelled' => 'Отменён',
-    );
-    return isset($names[$status]) ? $names[$status] : $status;
+    return TripStatus::tryFrom((string)$status)?->label() ?? $status;
 }
 
 function invoice_status_name($status)
 {
-    $names = array(
-        'draft' => 'Черновик',
-        'sent' => 'Отправлен',
-    );
-    return isset($names[$status]) ? $names[$status] : $status;
+    return InvoiceStatus::tryFrom((string)$status)?->label() ?? $status;
 }
 
 function format_dt($dt)
