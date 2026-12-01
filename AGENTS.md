@@ -19,7 +19,6 @@
 - New screen `public/billing.php`: month picker, "Show" button, a before/after/difference table per client with totals, and an "Apply" button with confirmation. The "Cost distribution" block on the trip card must read from `trip_split.php` via jQuery, like the other API-driven tables.
 - Recalculate October 2026 through the new screen. Apply overwrites totals and lines in `invoices` / `invoice_lines`, including for sent and exported invoices. Preserve existing invoice status and timestamps (`created_at`, `sent_at`, `exported_at`). Do not create separate tables for recalculated invoices; old totals are not retained after apply.
 - Preview includes clients found in either the current invoices for the period or the new calculation. Clients absent from both are omitted. If a client has a current invoice but no new calculated trips, "after" equals "before" and difference is `0`. If there is no old invoice, "before" is `0.00`.
-- During apply, if a client has no new calculated invoice, compare the existing invoice total with the sum of its trip lines. If they differ, correct the invoice total to match the line sum; do not remove or recalculate those lines.
 - Record what the screen showed after applying October in `README.md` as a table. The narrated screen recording is produced by a human; do not claim it exists in the report.
 
 ## Where the logic lives
@@ -42,7 +41,7 @@
   - `choose_split_method($trip_id, $default)` queries which methods are valid for every cargo row; `NULL` and values `<= 0` invalidate a method. It uses the requested available method, otherwise the priority `volume`, `weight`, `equal`;
   - `normalize_cost_divided_by_clients($cost, $client_units)` returns per-client shares and amounts, with the rounding remainder allocated deterministically by `client_id`;
   - `calc_trip_split($trip_id, $split_by = 'volume')` is the new calculation entry point. `calc_share($trip_id)` remains the legacy weight-based calculation used by existing consumers, including `public/load_report.php`;
-  - `billing_run_period($period)` is the legacy immediate invoice generator. `billing_apply_period($period)` follows its create/update and transaction pattern but uses `calc_trip_split()` for allocation, not legacy `calc_share()`. For an invoice without a new calculation it reconciles `invoices.total` to the sum of existing `invoice_lines`.
+  - `billing_run_period($period)` is the legacy immediate invoice generator. `billing_apply_period($period)` follows its create/update and transaction pattern but uses `calc_trip_split()` for allocation, not legacy `calc_share()`. Invoices without a new calculation are left unchanged.
 - `public/trip.php` still renders the share table server-side. Keep the trip and cargo cards there, but move the "Cost distribution" block to jQuery + `trip_split.php`.
 - `public/api/trips.php` is the API pattern: prepared statements, filters, and `json_out()`. Follow it for the new endpoints, with validation for `trip_id` and `period` (`YYYY-MM`).
 - `public/invoices.php` and `public/billing_run.php` are the old screen and the old immediate-run button. Keep them; the new `public/billing.php` works with preview/apply against `invoices` / `invoice_lines`.

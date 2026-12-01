@@ -11,6 +11,5 @@ json_out([
     'period' => $period,
     'created' => $result['created'],
     'updated' => $result['updated'],
-    'reconciled' => $result['reconciled'],
     'unchanged' => $result['unchanged'],
 ]);

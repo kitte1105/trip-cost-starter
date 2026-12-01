@@ -291,12 +291,8 @@ function calc_trip_split(int $trip_id, $split_by = 'volume'): ?array
 function billing_preview_period(string $period): array
 {
     $clients = [];
-    $calculated_client_ids = [];
     $total_before_units = 0;
     $total_after_units = 0;
-    $get_lines_st = db()->prepare(
-        'SELECT amount FROM invoice_lines WHERE invoice_id = ?'
-    );
 
     foreach (get_invoices_by_period($period) as $invoice) {
         $client_id = (int)$invoice['client_id'];
@@ -305,13 +301,11 @@ function billing_preview_period(string $period): array
                 'client_id' => $client_id,
                 'name' => $invoice['client_name'],
                 'invoice_id' => (int)$invoice['id'],
-                'invoice_ids' => [],
                 'before_units' => 0,
                 'after_units' => 0,
             ];
         }
 
-        $clients[$client_id]['invoice_ids'][] = (int)$invoice['id'];
         $invoice_units = to_kopecks($invoice['total']);
         $clients[$client_id]['before_units'] += $invoice_units;
         $clients[$client_id]['after_units'] += $invoice_units;
@@ -321,13 +315,11 @@ function billing_preview_period(string $period): array
 
     foreach (get_calculated_invoices_by_period($period) as $calculated_invoice) {
         $client_id = $calculated_invoice['client_id'];
-        $calculated_client_ids[$client_id] = true;
         if (!isset($clients[$client_id])) {
             $clients[$client_id] = [
                 'client_id' => $client_id,
                 'name' => $calculated_invoice['client_name'],
                 'invoice_id' => null,
-                'invoice_ids' => [],
                 'before_units' => 0,
                 'after_units' => 0,
             ];
@@ -338,27 +330,6 @@ function billing_preview_period(string $period): array
         $clients[$client_id]['after_units'] = $calculated_total_units;
         $total_after_units += $calculated_total_units;
     }
-
-    foreach ($clients as $client_id => &$client) {
-        if (
-            isset($calculated_client_ids[$client_id])
-            || !$client['invoice_ids']
-        ) {
-            continue;
-        }
-
-        $lines_total_units = 0;
-        foreach ($client['invoice_ids'] as $invoice_id) {
-            $get_lines_st->execute([$invoice_id]);
-            foreach ($get_lines_st->fetchAll() as $line) {
-                $lines_total_units += to_kopecks($line['amount']);
-            }
-        }
-
-        $total_after_units += $lines_total_units - $client['after_units'];
-        $client['after_units'] = $lines_total_units;
-    }
-    unset($client);
 
     $result_clients = [];
 
@@ -384,7 +355,6 @@ function billing_preview_period(string $period): array
 
 /**
  * Применяет новый расчёт счетов за период в существующих таблицах.
- * Для счета без нового расчёта сверяет итог с суммой строк по рейсам.
  */
 function billing_apply_period(string $period): array
 {
@@ -410,7 +380,6 @@ function billing_apply_period(string $period): array
 
         $created = 0;
         $updated = 0;
-        $reconciled = 0;
         $unchanged = 0;
 
         $insert_invoice_st = $db->prepare("INSERT INTO invoices
@@ -508,28 +477,9 @@ function billing_apply_period(string $period): array
 
         foreach ($existing_invoices as $invoice) {
             $client_id = (int)$invoice['client_id'];
-            if (isset($calculated_invoices[$client_id])) {
-                continue;
-            }
-
-            $get_lines_st->execute([(int)$invoice['id']]);
-            $current_lines = $get_lines_st->fetchAll();
-            $lines_total_units = 0;
-            foreach ($current_lines as $line) {
-                $lines_total_units += to_kopecks($line['amount']);
-            }
-
-            $invoice_total_units = to_kopecks($invoice['total']);
-            if ($lines_total_units === $invoice_total_units) {
+            if (!isset($calculated_invoices[$client_id])) {
                 $unchanged++;
-                continue;
             }
-
-            $update_total_st->execute([
-                format_amount_for_json($lines_total_units),
-                (int)$invoice['id'],
-            ]);
-            $reconciled++;
         }
 
         $db->commit();
@@ -537,7 +487,6 @@ function billing_apply_period(string $period): array
         return [
             'created' => $created,
             'updated' => $updated,
-            'reconciled' => $reconciled,
             'unchanged' => $unchanged,
         ];
     } catch (Throwable $exception) {
